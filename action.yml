@@ -1,0 +1,38 @@
+name: Satkiln
+description: Install satkiln and run it on the *.kiln.toml files of a repository
+inputs:
+  version:
+    description: Release to install, such as v0.5.0
+    required: true
+  args:
+    description: Arguments for satkiln
+    default: test
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        ARGS: ${{ inputs.args }}
+        REPOSITORY: ${{ github.action_repository }}
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) target=x86_64-unknown-linux-gnu ;;
+          Linux-ARM64) target=aarch64-unknown-linux-gnu ;;
+          macOS-ARM64) target=aarch64-apple-darwin ;;
+          macOS-X64) target=x86_64-apple-darwin ;;
+          *) echo "no satkiln build for $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        name=satkiln-$target
+        mkdir -p "$RUNNER_TEMP/satkiln"
+        cd "$RUNNER_TEMP/satkiln"
+        for file in "$name.tar.gz" "$name.tar.gz.sha256"; do
+          curl -fsSLO "https://github.com/$REPOSITORY/releases/download/$VERSION/$file"
+        done
+        shasum -a 256 -c "$name.tar.gz.sha256"
+        tar xzf "$name.tar.gz" --strip-components 1
+        echo "$RUNNER_TEMP/satkiln" >> "$GITHUB_PATH"
+        cd "$GITHUB_WORKSPACE"
+        read -ra args <<< "$ARGS"
+        "$RUNNER_TEMP/satkiln/satkiln" "${args[@]}"

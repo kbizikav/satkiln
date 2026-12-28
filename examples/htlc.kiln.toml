@@ -1,0 +1,35 @@
+# Hash time-locked contract: bob needs the preimage, alice gets a refund at height 1200000.
+descriptor = "wsh(andor(pk(@bob),sha256(@secret),and_v(v:pkh(@alice),after(1200000))))"
+
+[[spend]]
+name = "bob claims with the preimage"
+sign = ["bob"]
+preimages = ["secret"]
+expect = "ok"
+
+[[spend]]
+name = "bob cannot claim with a wrong preimage"
+witness = ["0000000000000000000000000000000000000000000000000000000000000000", "<sig:bob>"]
+expect = "EVAL_FALSE"
+
+[[spend]]
+name = "alice gets the refund at the timeout"
+sign = ["alice"]
+locktime = 1200000
+expect = "ok"
+
+[[spend]]
+name = "alice cannot refund one block early"
+sign = ["alice"]
+locktime = 1199999
+expect = "UNSATISFIED_LOCKTIME"
+
+[[never]]
+name = "bob cannot spend without the preimage"
+keys = ["bob"]
+
+[[never]]
+name = "alice cannot spend before the timeout, even with the preimage"
+keys = ["alice"]
+preimages = ["secret"]
+before = ["after(1200000)"]

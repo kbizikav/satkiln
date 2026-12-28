@@ -1,0 +1,39 @@
+# A vault: the cold key can always spend, the hot key only after 144 blocks (about a day).
+# `@name` is a throwaway test key derived from its name.
+descriptor = "tr(@nums,{pk(@cold),and_v(v:pk(@hot),older(144))})"
+
+[[spend]]
+name = "cold can spend at any time"
+sign = ["cold"]
+expect = "ok"
+
+[[spend]]
+name = "hot can spend after 144 blocks"
+sign = ["hot"]
+sequence = 144
+expect = "ok"
+
+[[spend]]
+name = "hot cannot spend after 143 blocks"
+sign = ["hot"]
+sequence = 143
+expect = "UNSATISFIED_LOCKTIME"
+
+[[spend]]
+name = "hot cannot sign for cold"
+leaf = "pk(@cold)"
+witness = ["<sig:hot>"]
+expect = "SCHNORR_SIG"
+
+[[spend]]
+name = "nobody can use the key path"
+witness = ["<sig:cold>"]
+expect = "SCHNORR_SIG"
+
+[[never]]
+name = "hot alone cannot take the coins in the first 143 blocks"
+keys = ["hot"]
+before = ["older(144)"]
+
+[[never]]
+name = "nobody without a key can ever spend"

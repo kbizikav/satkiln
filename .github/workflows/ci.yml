@@ -1,0 +1,38 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Boost
+        run: if [ "$RUNNER_OS" = macOS ]; then brew install boost; else sudo apt-get update && sudo apt-get install -y libboost-dev libclang-dev; fi
+      - name: Install Bitcoin Core
+        run: |
+          sh .github/install-bitcoin-core.sh "$RUNNER_TEMP/bitcoin"
+          echo "$RUNNER_TEMP/bitcoin" >> "$GITHUB_PATH"
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --no-fail-fast
+      - run: cargo run --locked -- test --policy examples
+      - run: cargo run --locked -- fuzz examples
+  oldest-rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libboost-dev libclang-dev
+      - name: Build with the version that Cargo.toml promises
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal
+          cargo "+$version" build --locked

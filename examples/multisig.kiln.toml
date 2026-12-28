@@ -1,0 +1,18 @@
+# 2-of-3 multisig in P2WSH.
+descriptor = "wsh(multi(2,@alice,@bob,@carol))"
+
+[[spend]]
+name = "alice and carol"
+sign = ["alice", "carol"]
+expect = "ok"
+
+[[spend]]
+name = "alice with a forged signature for bob"
+sign = ["alice"]
+forge = ["bob"]
+expect = "EVAL_FALSE"
+
+[[spend]]
+name = "one signature used twice"
+witness = ["<>", "<sig:alice>", "<sig:alice>"]
+expect = "EVAL_FALSE"

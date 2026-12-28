@@ -1,0 +1,16 @@
+# Raw assembly, for scripts that are not Miniscript. Anyone who knows the preimage can spend.
+script = "SHA256 @sha256:secret EQUAL"
+wrap = "wsh"
+
+[[spend]]
+name = "the preimage opens it"
+witness = "<preimage:secret>"
+expect = "ok"
+
+[[spend]]
+name = "anything else does not"
+witness = "<00>"
+expect = "EVAL_FALSE"
+
+[[never]]
+name = "nobody can spend without the preimage"

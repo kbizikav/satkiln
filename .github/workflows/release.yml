@@ -1,0 +1,35 @@
+# Push a tag such as v0.5.0 to build binaries and draft a release. Publishing the draft is manual.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  draft:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag must match the version in Cargo.toml
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+  build:
+    needs: draft
+    strategy:
+      matrix:
+        # The oldest Ubuntu, so that the binaries run on most distributions.
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Boost
+        run: if [ "$RUNNER_OS" = macOS ]; then brew install boost; else sudo apt-get update && sudo apt-get install -y libboost-dev libclang-dev; fi
+      - run: sh .github/package.sh
+      - run: ./target/release/satkiln test examples
+      - name: Upload to the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/*
