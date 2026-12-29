@@ -1,33 +1,95 @@
 # Satkiln
 
-Satkiln is a command-line tool for Bitcoin spending conditions: Script, Miniscript and Taproot. It is modelled on [Foundry](https://github.com/foundry-rs/foundry), which has `forge`, `cast` and `anvil`.
+Satkiln is a CLI and Rust library for working with Bitcoin spending conditions across Script, Miniscript, and Taproot. It follows the same mental model as [Foundry](https://github.com/foundry-rs/foundry) (`forge`, `cast`, and `anvil`).
 
-A **lock** is a spending condition, either a descriptor or a raw script. A `*.kiln.toml` file describes a lock and its tests. Each `[[spend]]` is one attempt to unlock it with the expected result. Each `[[never]]` is something that must be impossible.
+You can start a local regtest node and fund or spend scripts right away, move a lock into a `*.kiln.toml` file for repeatable tests and safety checks, or drive multi-transaction flows directly from Rust.
 
-- Bitcoin Core's consensus code judges every spend. There is no second interpreter.
-- A test for something that must fail names the reason of the failure, so it cannot pass because of a typo.
-- Satkiln searches for witnesses that break `[[never]]`.
-- The same file works with real coins, using your node or a public server.
+- Bitcoin Core's own consensus code checks every spend. There is no separate script interpreter.
+- Negative tests name the exact consensus failure reason, so a typo cannot make a test pass by accident.
+- `[[never]]` rules actively search for witnesses that break your invariants.
+- The same lock file runs against real coins on regtest, signet, testnet4, or mainnet.
 
 [File format](docs/format.md) · [Examples](examples)
 
 ## Status
 
-Satkiln is young software. The tracer comes from an unmerged Bitcoin Core pull request, pinned to one commit. Satkiln has been used to send on regtest and signet, never on mainnet. Sending on mainnet is off unless you ask for it.
+Satkiln is early software. Script tracing relies on an unmerged Bitcoin Core pull request pinned to a single commit. Sending coins has been used on regtest and signet, never on mainnet. Mainnet broadcasting is disabled unless you explicitly opt in.
 
 ## Install
 
-You need Rust 1.88, CMake, a C++20 compiler and Boost headers. Run `brew install cmake boost` or `apt install cmake libclang-dev libboost-dev`. The first build compiles Bitcoin Core's validation code and takes a few minutes.
+You need Rust 1.88, CMake, a C++20 compiler, and Boost headers (`brew install cmake boost` on macOS, or `apt install cmake libclang-dev libboost-dev` on Debian/Ubuntu). The first build compiles Bitcoin Core's validation code and takes a few minutes.
 
 ```sh
 cargo install --locked --git https://github.com/kbizikav/satkiln
 ```
 
-`satkiln test`, `fuzz`, `debug`, `snapshot` and `decode` need nothing else. Node commands call `bitcoind` and `bitcoin-cli` from `PATH`, tested with v30.2.
+Offline commands (`test`, `fuzz`, `debug`, `snapshot`, and `decode`) need nothing else. Node commands call `bitcoind` and `bitcoin-cli` from `PATH`, tested with v30.2.
 
-## Quick start: test a lock
+## Fund and spend on localnet
 
-Save this vault as `vault.kiln.toml`. The cold key can always spend. The hot key must wait 144 blocks. `@hot` and `@cold` are test keys. `@nums` is a key nobody has.
+Start a private regtest node in one terminal. It comes with a wallet funded with 50 BTC, stores its state under `.satkiln/regtest`, deletes that directory on Ctrl-C, and mines a block automatically whenever a transaction arrives.
+
+```sh
+satkiln node
+```
+
+If you want finer control over block timing, pass `--block-time 10` to mine on a 10-second interval, or `--no-mining` to mine only when you call `satkiln mine` (handy for inspecting or replacing unconfirmed transactions).
+
+Open a second terminal in the same directory so other commands pick up the running node automatically.
+
+### Raw script
+
+Create a destination account so you have somewhere to send the unlocked coins, then fund and spend a P2WSH script directly from the command line.
+
+```sh
+satkiln wallet new alice                                                      # prompts for a password
+satkiln fund --script "ADD 5 NUMEQUAL" --witness "2 3" --amount 1             # dry run, sends nothing
+satkiln fund --script "ADD 5 NUMEQUAL" --witness "2 3" --amount 1 --broadcast
+satkiln spend --script "ADD 5 NUMEQUAL" --witness "2 3" --to alice --broadcast
+```
+
+A few details worth knowing while trying scripts locally.
+
+- Write numbers in decimal, raw data as `<hex>`, or pass the whole script as `0x93559c`.
+- On `fund`, `--witness` is executed as a sanity check before anything is locked. If it fails, nothing is sent.
+- `fund` prints the matching `spend` command and records the script under `.satkiln/deployments/regtest/`.
+- Raw scripts cannot be signed by Satkiln, so `satkiln spend --script` always needs `--witness`.
+- `spend` looks for coins at the script's P2WSH address by default. Pass another address after `spend` if the coins sit somewhere else.
+
+### Descriptor with accounts and a timelock
+
+For key-based locks, create local encrypted accounts and reference them as `@name` inside a descriptor. In this vault, `cold` can spend anytime, `hot` has to wait 144 blocks, and `@nums` is the unspendable BIP341 key path point.
+
+```sh
+satkiln wallet new cold
+satkiln wallet new hot
+
+satkiln fund --descriptor "tr(@nums,{pk(@cold),and_v(v:pk(@hot),older(144))})" --amount 0.5 --broadcast
+satkiln mine 144
+satkiln spend --descriptor "tr(@nums,{pk(@cold),and_v(v:pk(@hot),older(144))})" \
+  --account hot --to cold --broadcast
+```
+
+- Each `@name` resolves to `--key NAME=VALUE` first, then to a matching local account. On regtest, if no name matches an account, Satkiln falls back to deterministic public test keys.
+- You only need `satkiln mine` when advancing a timelock. Regular spends confirm immediately with `satkiln node`.
+- `satkiln spend --descriptor` locates the coins, figures out which path your `--account` can unlock, and picks the branch with the shortest wait.
+- For hashlocks, `satkiln hash sha256` (without a value) generates a random 32-byte secret and prints both the secret and its hash. Add `--text` to hash plain text instead of hex, pass the hash with `--key`, and supply the secret with `--preimage` when spending.
+
+### Handy localnet commands
+
+- `satkiln utxo TARGET` (alias `balance`) lists unspent outputs for an address, account, or `*.kiln.toml` file.
+- `satkiln send TO --amount BTC --account NAME --broadcast` pays an address or account. Leave off `--account` to pay from the node wallet.
+- `satkiln tx TXID` shows a transaction's block, fee, inputs, outputs, and scripts.
+- `satkiln block` prints height, hash, timestamps, and (for the tip) open `after(...)` timelocks and fee estimate.
+- `satkiln decode TEXT` explains a descriptor, address, script, transaction, or PSBT.
+- `--raw` prints only the signed transaction hex on stdout without broadcasting. `--psbt FILE` writes an unsigned PSBT for another wallet, and `satkiln broadcast` sends the signed result.
+- `satkiln wallet new` without a name only prints a fresh key without saving it. `satkiln wallet new-mnemonic NAME` (add `--words 24` for 24 words) and `satkiln wallet import NAME --mnemonic` manage BIP39 seeds whose first key matches other wallets under BIP84 native SegWit.
+
+## Using `*.kiln.toml` files
+
+Once you move past quick experiments, put the lock and its test cases into a `*.kiln.toml` file. A **lock** is either a descriptor or a raw script. Each `[[spend]]` is a spend attempt with its expected outcome, and each `[[never]]` asserts something that must remain impossible.
+
+Save the same vault as `vault.kiln.toml`. Inside test files, `@hot` and `@cold` are deterministic test keys and `@nums` is a key nobody controls.
 
 ```toml
 descriptor = "tr(@nums,{pk(@cold),and_v(v:pk(@hot),older(144))})"
@@ -50,6 +112,8 @@ keys = ["hot"]
 before = ["older(144)"]
 ```
 
+Run the suite without starting a node.
+
 ```console
 $ satkiln test
 vault.kiln.toml
@@ -61,87 +125,38 @@ vault.kiln.toml
 checked: consensus. Not checked: relay policy (use --policy)
 ```
 
-- `satkiln test --policy` also asks a throwaway regtest node whether it would relay each valid spend, once its timelocks have passed.
-- `satkiln debug vault.kiln.toml "hot cannot spend after 143 blocks"` steps through the script. It shows the stack, the branches and the Miniscript fragment behind each opcode.
-- If an attack on a `[[never]]` works, Satkiln prints a `[[spend]]` that does it. Paste it into the file and debug it. For descriptors, Miniscript's analysis covers every path. For raw scripts, Satkiln tries witnesses made of values the attacker knows and constants of the script, as far as the result says. That finds mistakes, but it is not a proof.
-- `satkiln fuzz` takes every valid spend and removes one signature, one preimage or one block of a timelock at a time. If the spend still works, that part protects nothing.
-- `satkiln snapshot` records the weight of every valid spend. `satkiln snapshot --check` fails when one changes.
-- `--json` prints output for other programs. Exit codes are 0 passed, 1 failed and 2 could not run.
-- `satkiln run TXID` runs a transaction's scripts again and prints every opcode under today's consensus rules. `--debug` opens the interactive debugger. `--input N` picks one input.
+### Testing and debugging tools
 
-## Use with coins on regtest
+- `satkiln test --policy` also spins up a throwaway regtest node and checks whether each valid spend would be relayed once its timelocks pass.
+- `satkiln debug vault.kiln.toml "hot cannot spend after 143 blocks"` opens an interactive debugger that steps opcode by opcode, showing the stack, branches, and Miniscript fragment.
+- If a `[[never]]` check breaks, Satkiln prints a ready-to-paste `[[spend]]` block that violates it. For descriptors, Miniscript analysis covers every path. For raw scripts, Satkiln searches witnesses built from known values and script constants, which catches mistakes but is not a proof.
+- `satkiln fuzz` strips one signature, one preimage, or one block of timelock at a time from every valid spend. If the spend still succeeds, that check protects nothing.
+- `satkiln snapshot` records the weight of each valid spend, and `satkiln snapshot --check` fails if any weight drifts.
+- `--json` outputs machine-readable results. Exit codes are `0` for pass, `1` for test failure, and `2` if Satkiln could not run.
+- `satkiln run TXID` replays an existing transaction under today's consensus rules and prints every opcode. Add `--debug` for the interactive debugger or `--input N` to pick a single input.
 
-`satkiln node` starts a regtest node with coins and stores its data in the current directory. Other commands find it when they run in the same directory. Every transaction gets a block at once. `--block-time 10` mines every 10 seconds. `--no-mining` mines no blocks by itself, so you can see or replace unconfirmed transactions. In another terminal:
+See [docs/format.md](docs/format.md) for every field and [examples](examples) for HTLC, multisig, vault, and raw-script specs.
+
+### Spending a file on localnet
+
+With `satkiln node` running, map the lock's names to your local accounts in `[keys.regtest]` and run the same `[[spend]]` by name.
 
 ```sh
-satkiln wallet new cold                                       # asks for a password, like `cast wallet new`
-satkiln wallet new hot
-satkiln wallet keys vault.kiln.toml >> vault.kiln.toml        # their public keys, as [keys.regtest]
-
-satkiln fund vault.kiln.toml --amount 0.5                     # checks everything, sends nothing
-satkiln fund vault.kiln.toml --amount 0.5 --broadcast         # from the node's wallet
+satkiln wallet keys vault.kiln.toml >> vault.kiln.toml
+satkiln fund vault.kiln.toml --amount 0.5
+satkiln fund vault.kiln.toml --amount 0.5 --broadcast
 satkiln mine 144
 satkiln utxo vault.kiln.toml
 satkiln spend vault.kiln.toml "hot can spend after 144 blocks" --to cold --account hot --broadcast
 ```
 
-- You only need `satkiln mine` to wait for a timelock.
-- An **account** is a password-encrypted key kept by `satkiln wallet`. Without `[keys.regtest]`, regtest uses public test keys.
-- `satkiln wallet new` without a name only prints the key.
-- `satkiln wallet new-mnemonic NAME` prints 12 BIP39 words, or 24 with `--words 24`, and keeps their first key as the account `NAME`. `satkiln wallet import NAME --mnemonic` restores it. Other wallets show the same address for those words, as the first address of a native SegWit account under BIP84.
-- `satkiln spend FILE NAME` uses the `[[spend]]` called `NAME`.
-- `satkiln send` pays an address or account. `--account NAME` pays from an account instead of the node's wallet.
-- `--raw` prints only the signed transaction in hex on stdout and does not send it.
-- `--psbt FILE` writes an unsigned PSBT for another wallet. `satkiln broadcast` sends the signed one.
-- `satkiln utxo` has the alias `balance`.
-- `satkiln block` prints height, hash and times. For the last block, it also lists open `after(...)` timelocks and the fee rate.
-- `satkiln decode` explains a descriptor, address, script, transaction or PSBT.
+Without `[keys.regtest]`, regtest uses the public test keys. You can also pass `--witness` with a file to test a witness that is not written in the TOML.
 
-## Without a file
+### Public networks
 
-`satkiln fund` and `satkiln spend` accept a file, `--descriptor` or `--script`. Only a file has tests. Without one, Satkiln checks that coins can be unlocked, not that nobody else can.
+Supported networks are `regtest` (the default), `signet`, `testnet4`, and `mainnet`. Set `SATKILN_NETWORK` if you do not want to pass `--network` on every command.
 
-### Descriptor
-
-Each `@name` is the account of that name. `--key NAME=VALUE` gives another public key or a hash. If no name is an account, regtest uses public test keys.
-
-```sh
-satkiln fund --descriptor "tr(@nums,{pk(@cold),and_v(v:pk(@hot),older(144))})" --amount 0.5 --broadcast
-satkiln mine 144
-satkiln spend --descriptor "tr(@nums,{pk(@cold),and_v(v:pk(@hot),older(144))})" \
-  --account hot --to cold --broadcast
-```
-
-`satkiln fund` prints the `spend` command. `satkiln spend` finds the address, finds out how the account can unlock the coins, and picks the way that waits least.
-
-`satkiln hash KIND` without a value makes a new random secret of 32 bytes and prints the secret and its hash. Values are hex unless `--text` is given. Pass the hash with `--key` and the secret with `--preimage`.
-
-### Raw script
-
-Satkiln cannot sign for raw scripts, so `satkiln spend --script` needs `--witness`.
-
-```sh
-satkiln fund --script "ADD 5 NUMEQUAL" --witness "2 3" --amount 1 --broadcast
-satkiln spend --script "ADD 5 NUMEQUAL" --witness "2 3" --to alice --broadcast
-```
-
-Write numbers in decimal and other data as `<hex>`. `--script 0x93559c` also works. `satkiln spend` looks for the coins at the P2WSH address of the script. For another kind of address, put it after `spend`. With a file, `--witness` tries a witness that is not in the file. All of this works on every network.
-
-## Public networks
-
-Networks are `regtest`, `signet`, `testnet4` and `mainnet`. The default is `regtest`. `SATKILN_NETWORK` sets the default for `--network`.
-
-On `signet`, `testnet4` and `mainnet`, mempool.space is used through `curl` if no local node answers. A note says so.
-
-```sh
-satkiln utxo cold --network signet
-satkiln send cold --amount 0.001 --account hot --network signet --broadcast
-```
-
-- `--api` forces a public server even if there is a node.
-- `--api=URL` uses another Esplora server, which needs `/txs/test`.
-- `--wallet` or `--cli-arg` asks only your node, even if it does not answer.
-- Networks other than `regtest` refuse public test keys. Put real keys in `[keys.signet]` or your network's table.
+Networks other than `regtest` refuse public test keys. Add real public keys (or extended keys ending in a single-key path like `/0/5`) under the matching table.
 
 ```toml
 [keys.signet]
@@ -149,60 +164,87 @@ hot = "[d34db33f/86h/1h/0h]tpub.../0/5"
 cold = "02..."
 ```
 
-On public networks, sign with `--account NAME`, `--wallet NAME` or `--psbt FILE`. Send a signed PSBT with `satkiln broadcast`.
+On `signet`, `testnet4`, and `mainnet`, Satkiln falls back to mempool.space through `curl` whenever no local node responds, and prints a note when it does.
+
+```sh
+satkiln utxo cold --network signet
+satkiln send cold --amount 0.001 --account hot --network signet --broadcast
+```
+
+- `--api` forces the public server even when a local node is running. `--api=URL` points to another Esplora server (it must expose `/txs/test`).
+- `--wallet NAME` or `--cli-arg ARG` talks strictly to your own node and never falls back to a public server.
+- Sign on public networks with `--account NAME`, `--wallet NAME`, or `--psbt FILE` followed by `satkiln broadcast`.
+
+## Using Satkiln as a library
+
+When a contract spans multiple transactions (vault unvaulting, RBF replacements, CPFP packages, mock-time jumps, or chain reorgs), drive Satkiln from Rust inside `cargo test`.
+
+```rust,no_run
+use satkiln::{node::Node, spec::{build, test_output, Spec}};
+
+let spec = Spec::load("vault.kiln.toml".as_ref())?;
+let lock = spec.lock()?;
+let hot = &spec.spend[0];
+
+let node = Node::temporary("bitcoind".as_ref())?;
+let coins = bitcoin::TxOut { value: bitcoin::Amount::ONE_BTC, script_pubkey: lock.spk.clone() };
+let outpoint = node.fund(&coins)?; // mined immediately, so it starts with 1 confirmation
+let tx = build(&lock, hot, outpoint, coins.value, test_output(coins.value))?.tx;
+
+assert!(node.send(&tx).is_err()); // too early for older(144)
+node.mine(143)?;
+node.send(&tx)?;
+node.reorg(1)?;
+# Ok::<(), String>(())
+```
+
+- `Spec::load` and `spec.lock()` parse a `*.kiln.toml` file into a runnable lock.
+- `spec::build` builds and signs a single-input spend with test keys, while `spec::unsigned` and `spec::sign` let you customize versions, add inputs, and sign individual inputs with full prevout context.
+- `Node::temporary` spins up an isolated regtest `bitcoind` that cleans itself up on drop, exposing `fund`, `mine`, `set_time`, `send`, `send_package`, `confirmations`, and `reorg`.
+- `engine::verify` checks any input directly against Bitcoin Core consensus flags.
+
+See [tests/flows.rs](tests/flows.rs) for complete examples covering a two-step vault, RBF and v3 CPFP fee bumping, and multi-input Taproot/P2WSH transactions.
 
 ## Safety
 
-### What can lose coins
+### Avoiding lost coins
 
-- **Without the descriptor or script, the coins are lost.** `satkiln fund` saves it in `deployments/`. Back it up.
-- **Coins at a script that nothing unlocks are lost.**
-- **A witness without a signature can be copied.** Anyone who sees it before it is in a block can take the coins.
+- Without the descriptor or script, locked coins cannot be recovered. `satkiln fund` saves the record in `.satkiln/deployments/regtest/` on regtest and `deployments/<network>/` on public networks. Back it up.
+- Coins sent to a script that nothing can satisfy are permanently stuck.
+- Witnesses without a signature can be copied. Anyone who sees one before confirmation can steal the coins.
 
-Try a new lock with a small amount first, and spend it back. Only that shows that the owner of every key can sign.
+Always test a new lock with a small amount first and spend it back to confirm every key holder can actually sign.
 
-### Sending
+### Broadcasting and mainnet
 
-`send`, `fund` and `spend` send nothing without `--broadcast`. `satkiln broadcast` always sends. Mainnet also needs `--allow-mainnet` and typing `send` at a terminal.
+`send`, `fund`, and `spend` never broadcast without `--broadcast`. `satkiln broadcast` always sends. Mainnet additionally requires `--allow-mainnet` and typing `send` in an interactive terminal.
 
 ### Accounts
 
-Accounts are experimental. Keys are in `~/.satkiln/keystores`, encrypted as BIP38 describes. Each account has one native SegWit P2WPKH address, such as `bc1q...`, change included. There are no Taproot accounts yet, though accounts can pay Taproot addresses and sign `tr()` locks. The code is unaudited and does not wipe keys from memory. On mainnet, use only amounts you can afford to lose. `--private-key` works too, but your shell remembers it.
+Accounts are experimental and unaudited. Keys live in `~/.satkiln/keystores`, encrypted as BIP38 describes, and are not wiped from memory. Each account uses a single native SegWit P2WPKH address (including change). There are no Taproot accounts yet, though accounts can pay Taproot addresses and sign `tr()` locks. `--private-key` is supported but ends up in shell history.
 
-BIP39 words give different keys on mainnet than on the test networks, as BIP84 says. Add `--network mainnet` when you make or import an account for mainnet.
+BIP39 words derive different keys on mainnet than on test networks under BIP84, so pass `--network mainnet` when creating or importing a mainnet account. On mainnet, stick to amounts you can afford to lose.
 
-### Before coins are locked
+### Checks before locking and sending
 
-- File tests must pass. At least one valid spend must work as a PSBT built like real ones.
-- Warnings need `--allow-unsafe`, such as a branch without a signature or a passed timelock.
-- Test keys, private keys and keys no wallet would sign for are refused, as far as recognizable.
-- A descriptor for real coins must be `wsh()`, `wpkh()` or `tr()`, or one of the first two inside `sh()`.
+- Locking from a file requires all tests to pass and at least one valid spend to work as a PSBT built like a real one.
+- Warnings (such as a signatureless branch or an already-passed timelock) block locking unless you pass `--allow-unsafe`.
+- Test keys, private keys, and keys wallets cannot sign for are rejected wherever Satkiln can recognize them.
+- Descriptors for real coins must be `wsh()`, `wpkh()`, or `tr()`, or one of the first two wrapped in `sh()`.
+- For raw scripts on non-regtest networks, omitting `--witness` requires `--allow-unsafe`.
+- Before sending, Satkiln confirms the backend matches your network, checks node/server acceptance, and enforces `--max-fee` (including when writing a `--psbt`). If a spend gets stuck, re-run it with a higher `--fee-rate` to replace it. Locked coins must already be confirmed.
 
-### Before anything is sent
+### PSBTs and public servers
 
-- The node or server must match your network and accept the transaction.
-- The fee, computed from the spent coins, must be at most `--max-fee`, also with `--psbt`.
-
-If a spend is stuck, run it again with a higher `--fee-rate`. It replaces the first one. The locked coins themselves must be confirmed.
-
-### Raw scripts
-
-On `fund`, `--witness` is a test. If it fails, nothing is sent. Without it, networks other than `regtest` need `--allow-unsafe`.
-
-### PSBTs
-
-The PSBT stores the chosen spend path in the `satkiln` proprietary field. Signatures for another path are refused, even if the wallet could make them. A signer that removes this field removes the protection.
-
-### Public servers
-
-A public server sees your addresses, transactions and IP address. It cannot lie about the coins you spend or the fee, because Satkiln compares the previous transactions with their ids. It can hide coins, give a wrong height or time, or claim a send succeeded. With your own node, none of this applies.
+- PSBTs store the selected spend path in a `satkiln` proprietary field, rejecting signatures for any other path. A signer that strips that field removes this safeguard.
+- Public servers see your addresses, transactions, and IP address. They cannot spoof spent coin values or fees because Satkiln verifies previous transactions against their txids, but they can omit coins, lie about chain height or time, or falsely report a broadcast as succeeded. Running your own node avoids these risks.
 
 ## Foundry equivalents
 
 | Foundry | Satkiln |
 |---|---|
 | `anvil`, `--block-time`, `--no-mining`, `cast rpc anvil_mine` | `satkiln node`, `--block-time`, `--no-mining`, `satkiln mine` |
-| `cast wallet new`, `new-mnemonic`, `derive`, `import`, `list`, `address`, `change-password`, `remove`, `decrypt-keystore` | `satkiln wallet` with the same names |
+| `cast wallet new`, `new-mnemonic`, `derive`, `import`, `list`, `address`, `change-password`, `remove`, `decrypt-keystore` | `satkiln wallet` with the same subcommands |
 | `cast send TO --value 1ether --account NAME` | `satkiln send TO --amount 1 --account NAME --broadcast` |
 | `forge script --broadcast --account NAME` | `satkiln fund`, `satkiln spend`, `--broadcast`, `--account NAME` |
 | `cast send` to a contract without a script | `satkiln fund --descriptor`, `satkiln spend --descriptor` |
@@ -217,28 +259,6 @@ A public server sees your addresses, transactions and IP address. It cannot lie 
 | `cast decode-transaction`, `cast disassemble` | `satkiln decode` |
 | `--rpc-url URL` | `--api=URL`, or `--cli-arg` for your node |
 | `ETH_RPC_URL` | `SATKILN_NETWORK=signet` |
-
-## Library
-
-Use the library from `cargo test` for contracts with several transactions. It has the same locks, plus a node that can mine, move the clock, replace transactions, send packages and reorganize the chain. See [tests/flows.rs](tests/flows.rs).
-
-```rust,no_run
-use satkiln::{node::Node, spec::{build, test_output, Spec}};
-
-let spec = Spec::load("vault.kiln.toml".as_ref())?;
-let lock = spec.lock()?;
-let hot = &spec.spend[0];
-
-let node = Node::temporary("bitcoind".as_ref())?;
-let coins = bitcoin::TxOut { value: bitcoin::Amount::ONE_BTC, script_pubkey: lock.spk.clone() };
-let outpoint = node.fund(&coins)?;
-let tx = build(&lock, hot, outpoint, coins.value, test_output(coins.value))?.tx;
-assert!(node.send(&tx).is_err()); // too early
-node.mine(143)?;
-node.send(&tx)?;
-node.reorg(1)?;
-# Ok::<(), String>(())
-```
 
 ## License
 
